@@ -136,10 +136,14 @@ jobs:
           import android.os.Environment
           import android.provider.MediaStore
           import android.text.InputType
+          import android.view.View
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
           import android.widget.Button
           import android.widget.EditText
           import android.widget.LinearLayout
           import android.widget.ProgressBar
+          import android.widget.Spinner
           import android.widget.TextView
           import com.yausername.ffmpeg.FFmpeg
           import com.yausername.youtubedl_android.YoutubeDL
@@ -153,7 +157,11 @@ jobs:
               private lateinit var bar: ProgressBar
               private lateinit var goBtn: Button
               private lateinit var updBtn: Button
+              private lateinit var quality: Spinner
               private var ready = false
+
+              private val labels = listOf("480p", "720p", "1080p (Full HD)", "1440p (2K)", "2160p (4K)")
+              private val heights = listOf(480, 720, 1080, 1440, 2160)
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -185,8 +193,22 @@ jobs:
                       }
                   }
 
+                  val qLabel = TextView(this).apply {
+                      text = "Quality"
+                      textSize = 14f
+                  }
+
+                  quality = Spinner(this).apply {
+                      adapter = ArrayAdapter(
+                          this@MainActivity,
+                          android.R.layout.simple_spinner_dropdown_item,
+                          labels
+                      )
+                      setSelection(2)
+                  }
+
                   goBtn = Button(this).apply {
-                      text = "Download (up to 1080p)"
+                      text = "Download"
                       isEnabled = false
                       setOnClickListener { startDownload() }
                   }
@@ -209,6 +231,8 @@ jobs:
                   root.addView(title)
                   root.addView(urlBox)
                   root.addView(pasteBtn)
+                  root.addView(qLabel)
+                  root.addView(quality)
                   root.addView(goBtn)
                   root.addView(bar)
                   root.addView(status)
@@ -222,10 +246,16 @@ jobs:
                           YoutubeDL.getInstance().init(application)
                           FFmpeg.getInstance().init(application)
                           ready = true
+                          runOnUiThread { status.text = "Updating download engine..." }
+                          try {
+                              YoutubeDL.getInstance().updateYoutubeDL(application)
+                          } catch (e: Exception) {
+                              // offline or already latest, ignore
+                          }
                           runOnUiThread {
                               goBtn.isEnabled = true
                               updBtn.isEnabled = true
-                              status.text = "Ready. Paste a link and tap Download."
+                              status.text = "Ready. Paste a link, pick quality, tap Download."
                           }
                       } catch (e: Exception) {
                           runOnUiThread { status.text = "Engine failed to start: ${e.message}" }
@@ -273,28 +303,44 @@ jobs:
                       status.text = "Paste a link first."
                       return
                   }
+                  val h = heights[quality.selectedItemPosition]
                   setBusy(true)
                   bar.progress = 0
-                  status.text = "Starting..."
+                  status.text = "Checking available qualities..."
 
                   Thread {
                       val tmp = File(cacheDir, "dl")
                       tmp.deleteRecursively()
                       tmp.mkdirs()
                       try {
+                          var maxH = 0
+                          try {
+                              val info = YoutubeDL.getInstance().getInfo(url)
+                              maxH = info.formats?.maxOfOrNull { (it.height as Int?) ?: 0 } ?: 0
+                          } catch (e: Exception) {
+                              // could not read info, continue anyway
+                          }
+                          val note = if (maxH in 1 until h) {
+                              "This video only offers up to ${maxH}p. "
+                          } else ""
+                          runOnUiThread { status.text = note + "Downloading..." }
+
                           val req = YoutubeDLRequest(url)
-                          req.addOption(
-                              "-f",
-                              "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
-                          )
-                          req.addOption("--merge-output-format", "mp4")
+                          req.addOption("-f", "bv*[height<=$h]+ba/b[height<=$h]/b")
+                          if (h <= 1080) {
+                              req.addOption("-S", "res,ext:mp4:m4a")
+                              req.addOption("--merge-output-format", "mp4")
+                          } else {
+                              req.addOption("-S", "res,vcodec:vp9")
+                              req.addOption("--merge-output-format", "mkv")
+                          }
                           req.addOption("--no-playlist")
-                          req.addOption("-o", tmp.absolutePath + "/%(title).80s.%(ext)s")
+                          req.addOption("-o", tmp.absolutePath + "/%(title).70s_%(height)sp.%(ext)s")
 
                           YoutubeDL.getInstance().execute(req, "grab") { p, _, _ ->
                               runOnUiThread {
                                   if (p >= 0) bar.progress = p.toInt()
-                                  status.text = "Downloading... ${p.toInt()}%"
+                                  status.text = note + "Downloading... ${p.toInt()}%"
                               }
                           }
 
@@ -303,13 +349,14 @@ jobs:
                               ?: emptyList()
                           if (files.isEmpty()) throw Exception("No file was downloaded")
 
+                          val names = files.joinToString("\n") { it.name }
                           files.forEach {
                               saveToMovies(it)
                               it.delete()
                           }
                           runOnUiThread {
                               bar.progress = 100
-                              status.text = "Done! Saved ${files.size} file(s) in Movies/Grabber"
+                              status.text = note + "Done! Saved in Movies/Grabber:\n" + names
                           }
                       } catch (e: Exception) {
                           runOnUiThread { status.text = "Error: ${e.message}" }
