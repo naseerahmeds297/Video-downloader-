@@ -72,8 +72,8 @@ jobs:
                   applicationId = "com.naseer.grabber"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
                   ndk {
                       abiFilters += listOf("arm64-v8a", "armeabi-v7a")
                   }
@@ -103,6 +103,10 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
               <application
                   android:label="Grabber"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar">
@@ -120,250 +124,307 @@ jobs:
                           <data android:mimeType="text/plain" />
                       </intent-filter>
                   </activity>
+                  <service
+                      android:name=".DownloadService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
               </application>
           </manifest>
           EOF
 
-          cat > app/src/main/java/com/naseer/grabber/MainActivity.kt << 'EOF'
+          cat > app/src/main/java/com/naseer/grabber/DownloadStore.kt << 'EOF'
           package com.naseer.grabber
 
-          import android.app.Activity
-          import android.content.ClipboardManager
+          import android.app.Application
+          import com.yausername.ffmpeg.FFmpeg
+          import com.yausername.youtubedl_android.YoutubeDL
+          import java.util.concurrent.CopyOnWriteArrayList
+          import java.util.concurrent.atomic.AtomicInteger
+
+          // One download. state: 0 = running or waiting, 1 = done, 2 = error
+          class DlJob(val id: Int, val url: String, val height: Int) {
+              @Volatile var title: String = url
+              @Volatile var percent: Int = 0
+              @Volatile var text: String = "Waiting..."
+              @Volatile var state: Int = 0
+          }
+
+          object Engine {
+              @Volatile private var done = false
+
+              @Synchronized
+              fun init(app: Application) {
+                  if (done) return
+                  YoutubeDL.getInstance().init(app)
+                  FFmpeg.getInstance().init(app)
+                  done = true
+              }
+          }
+
+          object DownloadStore {
+              private val counter = AtomicInteger(0)
+              val jobs = CopyOnWriteArrayList<DlJob>()
+              private val listeners = CopyOnWriteArrayList<() -> Unit>()
+
+              fun add(url: String, height: Int): DlJob {
+                  val j = DlJob(counter.incrementAndGet(), url, height)
+                  jobs.add(j)
+                  changed()
+                  return j
+              }
+
+              fun get(id: Int): DlJob? = jobs.firstOrNull { it.id == id }
+
+              fun hasActive(url: String): Boolean = jobs.any { it.url == url && it.state == 0 }
+
+              fun activeCount(): Int = jobs.count { it.state == 0 }
+
+              fun clearFinished() {
+                  jobs.removeIf { it.state != 0 }
+                  changed()
+              }
+
+              fun addListener(l: () -> Unit) {
+                  listeners.add(l)
+              }
+
+              fun removeListener(l: () -> Unit) {
+                  listeners.remove(l)
+              }
+
+              fun changed() {
+                  for (l in listeners) l()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/naseer/grabber/DownloadService.kt << 'EOF'
+          package com.naseer.grabber
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
-          import android.os.Bundle
+          import android.content.pm.ServiceInfo
           import android.os.Environment
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
           import android.provider.MediaStore
-          import android.text.InputType
-          import android.view.View
-          import android.widget.AdapterView
-          import android.widget.ArrayAdapter
-          import android.widget.Button
-          import android.widget.EditText
-          import android.widget.LinearLayout
-          import android.widget.ProgressBar
-          import android.widget.Spinner
-          import android.widget.TextView
-          import com.yausername.ffmpeg.FFmpeg
           import com.yausername.youtubedl_android.YoutubeDL
           import com.yausername.youtubedl_android.YoutubeDLRequest
           import java.io.File
+          import java.util.concurrent.Executors
 
-          class MainActivity : Activity() {
+          class DownloadService : Service() {
 
-              private lateinit var urlBox: EditText
-              private lateinit var status: TextView
-              private lateinit var bar: ProgressBar
-              private lateinit var goBtn: Button
-              private lateinit var updBtn: Button
-              private lateinit var quality: Spinner
-              private var ready = false
+              companion object {
+                  const val NOTI_ID = 1
+                  const val CH_PROGRESS = "grabber_progress"
+                  const val CH_DONE = "grabber_done"
+              }
 
-              private val labels = listOf("480p", "720p", "1080p (Full HD)", "1440p (2K)", "2160p (4K)")
-              private val heights = listOf(480, 720, 1080, 1440, 2160)
+              private val pool = Executors.newCachedThreadPool()
+              private val main = Handler(Looper.getMainLooper())
+              private var running = 0
+              private var lastStartId = 0
+              private var wakeLock: PowerManager.WakeLock? = null
+              @Volatile private var lastKey = ""
 
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  val pad = (16 * resources.displayMetrics.density).toInt()
+              private val listener: () -> Unit = { updateNotification() }
 
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(pad, pad * 3, pad, pad)
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CH_PROGRESS, "Download progress", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  nm.createNotificationChannel(
+                      NotificationChannel(CH_DONE, "Download finished", NotificationManager.IMPORTANCE_DEFAULT)
+                  )
+                  DownloadStore.addListener(listener)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  lastStartId = startId
+                  startForeground(
+                      NOTI_ID,
+                      buildProgress("Grabber", 0, true),
+                      ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                  )
+                  val id = intent?.getIntExtra("jobId", -1) ?: -1
+                  val job = DownloadStore.get(id)
+                  if (job == null) {
+                      if (running == 0) shutdown()
+                      return START_NOT_STICKY
                   }
+                  running++
+                  lastKey = ""
+                  acquireLock()
+                  pool.execute { runJob(job) }
+                  updateNotification()
+                  return START_NOT_STICKY
+              }
 
-                  val title = TextView(this).apply {
-                      text = "Grabber"
-                      textSize = 28f
+              override fun onDestroy() {
+                  DownloadStore.removeListener(listener)
+                  releaseLock()
+                  pool.shutdown()
+                  super.onDestroy()
+              }
+
+              private fun acquireLock() {
+                  if (wakeLock == null) {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Grabber:download")
                   }
+                  if (wakeLock?.isHeld == false) wakeLock?.acquire(4 * 60 * 60 * 1000L)
+              }
 
-                  urlBox = EditText(this).apply {
-                      hint = "Paste video link here"
-                      inputType = InputType.TYPE_TEXT_VARIATION_URI
-                      setSingleLine(false)
-                      minLines = 2
-                  }
+              private fun releaseLock() {
+                  if (wakeLock?.isHeld == true) wakeLock?.release()
+              }
 
-                  val pasteBtn = Button(this).apply {
-                      text = "Paste from clipboard"
-                      setOnClickListener {
-                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                          val t = cm.primaryClip?.getItemAt(0)?.text
-                          if (t != null) urlBox.setText(t.toString().trim())
+              private fun shutdown() {
+                  releaseLock()
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  stopSelf(lastStartId)
+              }
+
+              private fun finishOne() {
+                  main.post {
+                      running--
+                      if (running <= 0) {
+                          running = 0
+                          shutdown()
                       }
                   }
+              }
 
-                  val qLabel = TextView(this).apply {
-                      text = "Quality"
-                      textSize = 14f
-                  }
+              private fun openApp(): PendingIntent {
+                  val i = Intent(this, MainActivity::class.java)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                  return PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE)
+              }
 
-                  quality = Spinner(this).apply {
-                      adapter = ArrayAdapter(
-                          this@MainActivity,
-                          android.R.layout.simple_spinner_dropdown_item,
-                          labels
+              private fun buildProgress(title: String, pct: Int, indeterminate: Boolean): Notification {
+                  return Notification.Builder(this, CH_PROGRESS)
+                      .setSmallIcon(android.R.drawable.stat_sys_download)
+                      .setContentTitle(title)
+                      .setContentText(if (indeterminate) "Starting..." else "$pct%")
+                      .setProgress(100, pct, indeterminate)
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .setContentIntent(openApp())
+                      .build()
+              }
+
+              private fun updateNotification() {
+                  val active = DownloadStore.jobs.filter { it.state == 0 }
+                  if (active.isEmpty()) return
+                  var sum = 0
+                  for (j in active) sum += j.percent
+                  val avg = sum / active.size
+                  val title = if (active.size == 1) active[0].title else "${active.size} videos downloading"
+                  val key = "$title|$avg"
+                  if (key == lastKey) return
+                  lastKey = key
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.notify(NOTI_ID, buildProgress(title, avg, false))
+              }
+
+              private fun notifyFinished(job: DlJob) {
+                  val ok = job.state == 1
+                  val n = Notification.Builder(this, CH_DONE)
+                      .setSmallIcon(
+                          if (ok) android.R.drawable.stat_sys_download_done
+                          else android.R.drawable.stat_notify_error
                       )
-                      setSelection(2)
-                  }
-
-                  goBtn = Button(this).apply {
-                      text = "Download"
-                      isEnabled = false
-                      setOnClickListener { startDownload() }
-                  }
-
-                  updBtn = Button(this).apply {
-                      text = "Update engine"
-                      isEnabled = false
-                      setOnClickListener { updateEngine() }
-                  }
-
-                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-                      max = 100
-                  }
-
-                  status = TextView(this).apply {
-                      text = "Starting engine..."
-                      textSize = 16f
-                  }
-
-                  root.addView(title)
-                  root.addView(urlBox)
-                  root.addView(pasteBtn)
-                  root.addView(qLabel)
-                  root.addView(quality)
-                  root.addView(goBtn)
-                  root.addView(bar)
-                  root.addView(status)
-                  root.addView(updBtn)
-                  setContentView(root)
-
-                  handleShare(intent)
-
-                  Thread {
-                      try {
-                          YoutubeDL.getInstance().init(application)
-                          FFmpeg.getInstance().init(application)
-                          ready = true
-                          runOnUiThread { status.text = "Updating download engine..." }
-                          try {
-                              YoutubeDL.getInstance().updateYoutubeDL(application)
-                          } catch (e: Exception) {
-                              // offline or already latest, ignore
-                          }
-                          runOnUiThread {
-                              goBtn.isEnabled = true
-                              updBtn.isEnabled = true
-                              status.text = "Ready. Paste a link, pick quality, tap Download."
-                          }
-                      } catch (e: Exception) {
-                          runOnUiThread { status.text = "Engine failed to start: ${e.message}" }
-                      }
-                  }.start()
+                      .setContentTitle(if (ok) "Download complete" else "Download failed")
+                      .setContentText(job.title)
+                      .setAutoCancel(true)
+                      .setContentIntent(openApp())
+                      .build()
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.notify(1000 + job.id, n)
               }
 
-              override fun onNewIntent(intent: Intent?) {
-                  super.onNewIntent(intent)
-                  handleShare(intent)
-              }
-
-              private fun handleShare(i: Intent?) {
-                  if (i?.action == Intent.ACTION_SEND) {
-                      val t = i.getStringExtra(Intent.EXTRA_TEXT)
-                      if (t != null) urlBox.setText(t.trim())
-                  }
-              }
-
-              private fun setBusy(busy: Boolean) {
-                  goBtn.isEnabled = !busy && ready
-                  updBtn.isEnabled = !busy && ready
-              }
-
-              private fun updateEngine() {
-                  setBusy(true)
-                  status.text = "Updating engine..."
-                  Thread {
-                      val msg = try {
-                          val r = YoutubeDL.getInstance().updateYoutubeDL(application)
-                          "Engine update: $r"
-                      } catch (e: Exception) {
-                          "Update failed: ${e.message}"
-                      }
-                      runOnUiThread {
-                          status.text = msg
-                          setBusy(false)
-                      }
-                  }.start()
-              }
-
-              private fun startDownload() {
-                  val url = urlBox.text.toString().trim()
-                  if (url.isEmpty()) {
-                      status.text = "Paste a link first."
-                      return
-                  }
-                  val h = heights[quality.selectedItemPosition]
-                  setBusy(true)
-                  bar.progress = 0
-                  status.text = "Checking available qualities..."
-
-                  Thread {
-                      val tmp = File(cacheDir, "dl")
+              private fun runJob(job: DlJob) {
+                  val tmp = File(cacheDir, "dl/job" + job.id)
+                  try {
+                      Engine.init(application)
                       tmp.deleteRecursively()
                       tmp.mkdirs()
+
+                      job.text = "Checking available qualities..."
+                      DownloadStore.changed()
+
+                      val h = job.height
+                      var maxH = 0
                       try {
-                          var maxH = 0
-                          try {
-                              val info = YoutubeDL.getInstance().getInfo(url)
-                              maxH = info.formats?.maxOfOrNull { (it.height as Int?) ?: 0 } ?: 0
-                          } catch (e: Exception) {
-                              // could not read info, continue anyway
-                          }
-                          val note = if (maxH in 1 until h) {
-                              "This video only offers up to ${maxH}p. "
-                          } else ""
-                          runOnUiThread { status.text = note + "Downloading..." }
-
-                          val req = YoutubeDLRequest(url)
-                          req.addOption("-f", "bv*[height<=$h]+ba/b[height<=$h]/b")
-                          if (h <= 1080) {
-                              req.addOption("-S", "res,ext:mp4:m4a")
-                              req.addOption("--merge-output-format", "mp4")
-                          } else {
-                              req.addOption("-S", "res,vcodec:vp9")
-                              req.addOption("--merge-output-format", "mkv")
-                          }
-                          req.addOption("--no-playlist")
-                          req.addOption("-o", tmp.absolutePath + "/%(title).70s_%(height)sp.%(ext)s")
-
-                          YoutubeDL.getInstance().execute(req, "grab") { p, _, _ ->
-                              runOnUiThread {
-                                  if (p >= 0) bar.progress = p.toInt()
-                                  status.text = note + "Downloading... ${p.toInt()}%"
-                              }
-                          }
-
-                          val files = tmp.listFiles()
-                              ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-                              ?: emptyList()
-                          if (files.isEmpty()) throw Exception("No file was downloaded")
-
-                          val names = files.joinToString("\n") { it.name }
-                          files.forEach {
-                              saveToMovies(it)
-                              it.delete()
-                          }
-                          runOnUiThread {
-                              bar.progress = 100
-                              status.text = note + "Done! Saved in Movies/Grabber:\n" + names
-                          }
+                          val info = YoutubeDL.getInstance().getInfo(job.url)
+                          maxH = info.formats?.maxOfOrNull { (it.height as Int?) ?: 0 } ?: 0
+                          val t = info.title
+                          if (!t.isNullOrBlank()) job.title = t
                       } catch (e: Exception) {
-                          runOnUiThread { status.text = "Error: ${e.message}" }
-                      } finally {
-                          runOnUiThread { setBusy(false) }
+                          // could not read info, continue anyway
                       }
-                  }.start()
+                      val note = if (maxH in 1 until h) {
+                          "This video only offers up to ${maxH}p. "
+                      } else ""
+                      job.text = note + "Downloading..."
+                      DownloadStore.changed()
+
+                      val req = YoutubeDLRequest(job.url)
+                      req.addOption("-f", "bv*[height<=$h]+ba/b[height<=$h]/b")
+                      if (h <= 1080) {
+                          req.addOption("-S", "res,ext:mp4:m4a")
+                          req.addOption("--merge-output-format", "mp4")
+                      } else {
+                          req.addOption("-S", "res,vcodec:vp9")
+                          req.addOption("--merge-output-format", "mkv")
+                      }
+                      req.addOption("--no-playlist")
+                      req.addOption("-o", tmp.absolutePath + "/%(title).70s_%(height)sp.%(ext)s")
+
+                      YoutubeDL.getInstance().execute(req, "grab" + job.id) { p, _, _ ->
+                          val pct = p.toInt()
+                          if (pct >= 0 && pct != job.percent) {
+                              job.percent = pct
+                              job.text = note + "Downloading... " + pct + "%"
+                              DownloadStore.changed()
+                          }
+                      }
+
+                      val files = tmp.listFiles()
+                          ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                          ?: emptyList()
+                      if (files.isEmpty()) throw Exception("No file was downloaded")
+
+                      val names = files.joinToString("\n") { it.name }
+                      files.forEach {
+                          saveToMovies(it)
+                          it.delete()
+                      }
+                      job.percent = 100
+                      job.text = note + "Done! Saved in Movies/Grabber:\n" + names
+                      job.state = 1
+                  } catch (e: Throwable) {
+                      job.text = "Error: " + e.message
+                      job.state = 2
+                  } finally {
+                      tmp.deleteRecursively()
+                      DownloadStore.changed()
+                      notifyFinished(job)
+                      finishOne()
+                  }
               }
 
               private fun saveToMovies(f: File) {
@@ -378,26 +439,65 @@ jobs:
                       put(MediaStore.Video.Media.MIME_TYPE, mime)
                       put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Grabber")
                   }
-                  val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                  val resolver = applicationContext.contentResolver
+                  val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                       ?: throw Exception("Could not create file in Movies")
-                  contentResolver.openOutputStream(uri)!!.use { out ->
+                  resolver.openOutputStream(uri)!!.use { out ->
                       f.inputStream().use { it.copyTo(out) }
                   }
               }
           }
           EOF
 
-      - name: Build APK
-        run: gradle assembleDebug --no-daemon
+          cat > app/src/main/java/com/naseer/grabber/MainActivity.kt << 'EOF'
+          package com.naseer.grabber
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Grabber-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          import android.Manifest
+          import android.app.Activity
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.TextView
+          import com.yausername.youtubedl_android.YoutubeDL
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: Grabber build ${{ github.run_number }}
-          files: app/build/outputs/apk/debug/app-debug.apk
-          
+          class MainActivity : Activity() {
+
+              private lateinit var urlBox: EditText
+              private lateinit var status: TextView
+              private lateinit var goBtn: Button
+              private lateinit var updBtn: Button
+              private lateinit var clearBtn: Button
+              private lateinit var jobsBox: LinearLayout
+              private lateinit var quality: Spinner
+              @Volatile private var ready = false
+              @Volatile private var updating = false
+
+              private val labels = listOf("480p", "720p", "1080p (Full HD)", "1440p (2K)", "2160p (4K)")
+              private val heights = listOf(480, 720, 1080, 1440, 2160)
+
+              private val storeListener: () -> Unit = {
+                  runOnUiThread {
+                      render()
+                      refreshButtons()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.pe
